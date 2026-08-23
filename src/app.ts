@@ -9,6 +9,12 @@ import { config } from './config';
 import routes from './routes';
 import { ErrorHandler } from './middleware/errorHandler';
 
+const PAYSTACK_WEBHOOK_PATH = '/api/v1/subscriptions/webhook/paystack';
+
+function isPaystackWebhook(req: express.Request): boolean {
+  return req.originalUrl.split('?')[0] === PAYSTACK_WEBHOOK_PATH;
+}
+
 export const createApp = (): express.Application => {
   const app = express();
 
@@ -43,11 +49,25 @@ export const createApp = (): express.Application => {
     },
     standardHeaders: true,
     legacyHeaders: false,
+    // Paystack controls webhook retry timing. Application rate limiting must
+    // not turn a valid retry into a 429 before signature verification.
+    skip: isPaystackWebhook,
   });
   app.use('/api/', limiter);
 
-  // Body parsing middleware
-  app.use(express.json({ limit: '10mb' }));
+  // Paystack webhook requires the exact raw request bytes for HMAC-SHA512
+  // signature verification. Mount express.raw for the exact webhook path
+  // BEFORE the global express.json parser so the raw Buffer is preserved.
+  app.use(PAYSTACK_WEBHOOK_PATH, express.raw({ type: 'application/json', limit: '1mb' }));
+
+  // Body parsing middleware — skip JSON parsing for the webhook path so the
+  // raw Buffer captured above is not overwritten. Other routes are unaffected.
+  app.use((req, res, next) => {
+    if (isPaystackWebhook(req)) {
+      return next();
+    }
+    express.json({ limit: '10mb' })(req, res, next);
+  });
   app.use(express.urlencoded({ extended: true, limit: '10mb' }));
   app.use(cookieParser());
 

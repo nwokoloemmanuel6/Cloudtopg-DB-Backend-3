@@ -1,3 +1,5 @@
+import { ClientSession } from 'mongoose';
+import mongoose from 'mongoose';
 import { SubscriptionRepository } from '../repositories/SubscriptionRepository';
 import { TransactionRepository } from '../repositories/TransactionRepository';
 import { PaymentPlanRepository } from '../repositories/PaymentPlanRepository';
@@ -17,17 +19,33 @@ import {
   UserStatus
 } from '../../../types';
 
+type SessionRunner = <T>(fn: (session: ClientSession | null) => Promise<T>) => Promise<T>;
+
+const defaultSessionRunner: SessionRunner = async <T>(fn: (session: ClientSession | null) => Promise<T>): Promise<T> => {
+  return mongoose.connection.transaction(fn as any) as Promise<T>;
+};
+
+export interface SubscriptionServiceDeps {
+  subscriptionRepo?: SubscriptionRepository;
+  transactionRepo?: TransactionRepository;
+  planRepo?: PaymentPlanRepository;
+  paystackService?: PaystackService;
+  sessionRunner?: SessionRunner;
+}
+
 export class SubscriptionService {
   private subscriptionRepo: SubscriptionRepository;
   private transactionRepo: TransactionRepository;
   private planRepo: PaymentPlanRepository;
   private paystackService: PaystackService;
+  private readonly sessionRunner: SessionRunner;
 
-  constructor() {
-    this.subscriptionRepo = new SubscriptionRepository();
-    this.transactionRepo = new TransactionRepository();
-    this.planRepo = new PaymentPlanRepository();
-    this.paystackService = new PaystackService();
+  constructor(deps?: SubscriptionServiceDeps) {
+    this.subscriptionRepo = deps?.subscriptionRepo ?? new SubscriptionRepository();
+    this.transactionRepo = deps?.transactionRepo ?? new TransactionRepository();
+    this.planRepo = deps?.planRepo ?? new PaymentPlanRepository();
+    this.paystackService = deps?.paystackService ?? new PaystackService();
+    this.sessionRunner = deps?.sessionRunner ?? defaultSessionRunner;
   }
 
   /**
@@ -122,15 +140,11 @@ export class SubscriptionService {
         });
       }
 
-      console.log('subscription', subscription);
-
       // Get payment plan
       const plan = await this.planRepo.findById(subscription.planId);
       if (!plan) {
         throw new Error('Payment plan not found');
       }
-
-      console.log('plan', plan);
 
       // // Validate payment amount
       // if (data.amount !== plan.installmentAmount) {
@@ -185,163 +199,187 @@ export class SubscriptionService {
   }
 
   /**
-   * Verify and process payment
+   * Verify and process payment.
+   *
+   * Idempotent: if the transaction is already SUCCESS, returns the existing
+   * transaction + subscription without re-crediting. Verifies the Paystack
+   * reference, amount and currency, then applies the credit inside a Mongoose
+   * ClientSession transaction using atomic conditional updates so concurrent
+   * webhook deliveries or duplicate redirects cannot double-credit a user.
    */
-  async verifyPayment(reference: string): Promise<{
+  async verifyPayment(reference: string, expectedUserId?: string): Promise<{
     transaction: ITransaction;
     subscription: ISubscription;
   }> {
-    try {
-      // Get transaction
-      const transaction = await this.transactionRepo.findByReference(reference);
-      if (!transaction) {
-        throw new Error('Transaction not found');
-      }
+    // 1. Locate the transaction.
+    const transaction = await this.transactionRepo.findByReference(reference);
+    if (!transaction) {
+      throw new Error('Transaction not found');
+    }
+    if (expectedUserId && String(transaction.userId) !== expectedUserId) {
+      throw new Error('Payment reference does not belong to the current user');
+    }
 
-      // Check if already processed
-      if (transaction.status === TransactionStatus.SUCCESS) {
-        if (!transaction.subscriptionId) {
-          throw new Error('Transaction does not have a subscription ID');
-        }
-        const subscription = await this.subscriptionRepo.findById(transaction.subscriptionId);
-        if (!subscription) {
-          throw new Error('Subscription not found');
-        }
-        return { transaction, subscription };
-      }
-
-      // Verify with Paystack
-      const paystackResponse = await this.paystackService.verifyTransaction(reference);
-
-      if (!paystackResponse.status) {
-        throw new Error('Payment verification failed');
-      }
-
-      const paymentData = paystackResponse.data;
-
-      // Check payment status
-      if (paymentData.status !== 'success') {
-        // Update transaction as failed
-        await this.transactionRepo.updateTransactionStatus(
-          reference,
-          TransactionStatus.FAILED,
-          undefined,
-          { paystackData: paymentData },
-          paymentData.gateway_response
-        );
-        throw new Error(`Payment failed: ${paymentData.gateway_response}`);
-      }
-
-      // Get subscription and plan
+    // 2. Idempotency short-circuit — already processed.
+    if (transaction.status === TransactionStatus.SUCCESS) {
       if (!transaction.subscriptionId) {
         throw new Error('Transaction does not have a subscription ID');
       }
-      const subscriptionId = transaction.subscriptionId; // Type narrowing
-      const subscription = await this.subscriptionRepo.findById(subscriptionId);
+      const subscription = await this.subscriptionRepo.findById(transaction.subscriptionId);
       if (!subscription) {
         throw new Error('Subscription not found');
       }
+      return { transaction, subscription };
+    }
 
-      const plan = await this.planRepo.findById(subscription.planId);
-      if (!plan) {
-        throw new Error('Payment plan not found');
+    // 3. Verify with Paystack (network call — done outside the DB transaction).
+    const paystackResponse = await this.paystackService.verifyTransaction(reference);
+    if (!paystackResponse.status) {
+      throw new Error('Payment verification failed');
+    }
+
+    const paymentData = paystackResponse.data;
+
+    // 4. Validate provider reference, amount and currency against our record.
+    if (paymentData.reference !== reference) {
+      throw new Error('Payment reference mismatch');
+    }
+    const expectedAmountKobo = Math.round(transaction.amount * 100);
+    if (paymentData.amount !== expectedAmountKobo) {
+      throw new Error(
+        `Payment amount mismatch: expected ${expectedAmountKobo} kobo, got ${paymentData.amount}`
+      );
+    }
+    if (paymentData.currency !== transaction.currency) {
+      throw new Error(
+        `Payment currency mismatch: expected ${transaction.currency}, got ${paymentData.currency}`
+      );
+    }
+
+    // 5. Do not permanently fail a local record from a non-final redirect
+    // observation. A later webhook/reconciliation call may return success for
+    // the same reference, and the atomic success fence can then recover it.
+    if (paymentData.status !== 'success') {
+      throw new Error(`Payment is not successful (status: ${paymentData.status})`);
+    }
+
+    if (!transaction.subscriptionId) {
+      throw new Error('Transaction does not have a subscription ID');
+    }
+    const subscriptionId = transaction.subscriptionId;
+
+    const subscription = await this.subscriptionRepo.findById(subscriptionId);
+    if (!subscription) {
+      throw new Error('Subscription not found');
+    }
+    const plan = await this.planRepo.findById(subscription.planId);
+    if (!plan) {
+      throw new Error('Payment plan not found');
+    }
+
+    if (!paymentData.paid_at || Number.isNaN(Date.parse(paymentData.paid_at))) {
+      throw new Error('Payment timestamp missing or invalid');
+    }
+    const paidAt = new Date(paymentData.paid_at);
+    const txMetadata = {
+      paystackData: paymentData,
+      semestersPaid: plan.semestersPerInstallment,
+      installmentNumber: Math.floor(subscription.totalAmountPaid / plan.installmentAmount) + 1,
+    };
+
+    // 6. Apply the credit inside a Mongoose transaction with atomic fences.
+    const result = await this.sessionRunner(async (session) => {
+      // Atomic PENDING -> SUCCESS fence. Returns null if a concurrent worker
+      // already marked it SUCCESS — in which case we skip crediting.
+      const fencedTx = await this.transactionRepo.markSuccess(
+        reference,
+        paidAt,
+        txMetadata,
+        session
+      );
+
+      if (!fencedTx) {
+        // Already processed concurrently — re-fetch and return without crediting.
+        const currentTx = await this.transactionRepo.findByReference(reference, session);
+        const currentSub = currentTx?.subscriptionId
+          ? await this.subscriptionRepo.findById(currentTx.subscriptionId, session)
+          : null;
+        if (!currentTx || currentTx.status !== TransactionStatus.SUCCESS || !currentSub) {
+          throw new Error('Payment is not in an already-processed success state');
+        }
+        return { transaction: currentTx, subscription: currentSub, credited: false };
       }
 
-      // Update transaction as successful
-      const updatedTransaction = await this.transactionRepo.updateTransactionStatus(
-        reference,
-        TransactionStatus.SUCCESS,
-        new Date(paymentData.paid_at),
-        {
-          paystackData: paymentData,
-          semestersPaid: plan.semestersPerInstallment,
-          installmentNumber: Math.floor(subscription.totalAmountPaid / plan.installmentAmount) + 1
-        }
-      );
-
-      // Update subscription
-      const newTotalPaid = subscription.totalAmountPaid + transaction.amount;
-      const newAmountRemaining = plan.totalAmount - newTotalPaid;
-      const newCurrentSemester = Math.min(
-        subscription.currentSemester + plan.semestersPerInstallment,
-        4
-      );
-
-      // Determine next payment details
+      // Compute next payment details (outside the atomic pipeline, from the
+      // pre-credit subscription snapshot — equivalent to prior behaviour).
+      const projectedRemaining = plan.totalAmount - (subscription.totalAmountPaid + transaction.amount);
       let nextPaymentDue: Date | undefined;
       let nextPaymentAmount: number | undefined;
 
-      if (newAmountRemaining > 0) {
-        // Calculate next payment due date based on plan type
+      if (projectedRemaining > 0) {
         nextPaymentDue = new Date();
-        
         if (plan.type === PaymentPlanType.EARLY_BIRD) {
-          // Early bird pays per semester (every 3 months)
           nextPaymentDue.setMonth(nextPaymentDue.getMonth() + 3);
         } else if (plan.type === PaymentPlanType.MID) {
-          // Mid pays every 2 semesters (every 6 months)
           nextPaymentDue.setMonth(nextPaymentDue.getMonth() + 6);
         }
-        // Normal plan pays upfront, so no next payment
-
         nextPaymentAmount = plan.installmentAmount;
       }
 
-      const updatedSubscription = await this.subscriptionRepo.updatePaymentInfo(
-        (subscription._id as any).toString(),
-        newTotalPaid,
-        newAmountRemaining,
-        newCurrentSemester,
+      // Atomic, guard-protected installment credit. Returns null if the
+      // subscription is already fully paid or was concurrently credited.
+      const updatedSubscription = await this.subscriptionRepo.creditInstallment(
+        subscriptionId,
+        transaction.amount,
+        plan.semestersPerInstallment,
+        plan.totalAmount,
         nextPaymentDue,
-        nextPaymentAmount
+        nextPaymentAmount,
+        session
       );
 
-      if (!updatedSubscription || !updatedTransaction) {
-        throw new Error('Failed to update subscription');
+      if (!updatedSubscription) {
+        // Concurrent credit / already fully paid — abort the transaction so the
+        // SUCCESS mark is rolled back and the caller can re-fetch the truth.
+        throw new Error('Subscription already credited or fully paid');
       }
 
-      // Update user's subscription reference if subscription is now active
-      // Also update user status to ADMITTED when they pay school fees (first payment)
+      // Update user state (subscription reference + ADMITTED on first payment).
       const isFirstPayment = subscription.totalAmountPaid === 0;
       const updateData: any = {};
-      
       if (updatedSubscription.status === SubscriptionStatus.ACTIVE) {
         updateData.subscription = updatedSubscription._id;
       }
-      
-      // Update user status to ADMITTED on first successful school fees payment
       if (isFirstPayment) {
         updateData.status = UserStatus.ADMITTED;
       }
-      
-      if (Object.keys(updateData).length > 0) {
-        const updatedUser = await User.findByIdAndUpdate(
-          updatedSubscription.userId,
-          updateData,
-          { new: true }
-        );
 
-        // Send subscription confirmation email on first payment (when user is admitted)
-        if (isFirstPayment && updatedUser) {
-          try {
-            await sendSubscriptionConfirmation({
-              email: updatedUser.email,
-              firstName: updatedUser.firstName,
-            });
-          } catch (emailError) {
-            console.error('Failed to send subscription confirmation email:', emailError);
-            // Don't fail payment verification if email fails
-          }
-        }
+      if (Object.keys(updateData).length > 0) {
+        await User.findByIdAndUpdate(updatedSubscription.userId, updateData, {
+          new: true,
+          session: session ?? undefined,
+        });
       }
 
-      return {
-        transaction: updatedTransaction,
-        subscription: updatedSubscription
-      };
-    } catch (error) {
-      throw new Error(`Failed to verify payment: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      return { transaction: fencedTx, subscription: updatedSubscription, credited: true };
+    });
+
+    // 7. Post-commit side effects (email). Failures must not flip the result.
+    if (result.credited && subscription.totalAmountPaid === 0) {
+      try {
+        const user = await User.findById(result.subscription.userId).lean();
+        if (user) {
+          await sendSubscriptionConfirmation({
+            email: user.email,
+            firstName: user.firstName,
+          });
+        }
+      } catch (emailError) {
+        console.error('Failed to send subscription confirmation email:', emailError);
+      }
     }
+
+    return { transaction: result.transaction, subscription: result.subscription };
   }
 
   /**

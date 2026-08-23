@@ -54,6 +54,15 @@ interface Config {
     callbackUrl: string;
     webhookUrl: string;
   };
+  applicationFee: {
+    amount: number;
+    currency: string;
+  };
+  assessment: {
+    accessSecret: string;
+    url: string;
+    grantTtlSeconds: number;
+  };
 }
 
 const config: Config = {
@@ -115,6 +124,17 @@ const config: Config = {
     callbackUrl: process.env.PAYSTACK_CALLBACK_URL || 'http://localhost:3000/study-kit',
     webhookUrl: process.env.PAYSTACK_WEBHOOK_URL || 'http://localhost:3000/api/v1/subscriptions/webhook/paystack',
   },
+
+  applicationFee: {
+    amount: parseInt(process.env.APPLICATION_FEE_AMOUNT || '20000', 10),
+    currency: process.env.APPLICATION_FEE_CURRENCY || 'NGN',
+  },
+
+  assessment: {
+    accessSecret: process.env.ASSESSMENT_ACCESS_SECRET || '',
+    url: process.env.ASSESSMENT_URL || 'http://localhost:8080/assessment/verify',
+    grantTtlSeconds: parseInt(process.env.ASSESSMENT_GRANT_TTL_SECONDS || '600', 10),
+  },
 };
 
 // Validate required environment variables
@@ -122,6 +142,8 @@ const validateConfig = (): void => {
   const requiredVars = [
     'JWT_SECRET',
     'JWT_REFRESH_SECRET',
+    'PAYSTACK_SECRET_KEY',
+    'ASSESSMENT_ACCESS_SECRET',
   ];
 
   const missingVars = requiredVars.filter(varName => !process.env[varName]);
@@ -136,6 +158,20 @@ const validateConfig = (): void => {
 
   if (config.jwt.refreshSecret.length < 32) {
     throw new Error('JWT_REFRESH_SECRET must be at least 32 characters long');
+  }
+
+  if (config.assessment.accessSecret.length < 32) {
+    throw new Error('ASSESSMENT_ACCESS_SECRET must be at least 32 characters long');
+  }
+
+  if (!Number.isFinite(config.applicationFee.amount) || config.applicationFee.amount <= 0) {
+    throw new Error('APPLICATION_FEE_AMOUNT must be a positive number');
+  }
+
+  if (!Number.isInteger(config.assessment.grantTtlSeconds) ||
+      config.assessment.grantTtlSeconds < 60 ||
+      config.assessment.grantTtlSeconds > 3600) {
+    throw new Error('ASSESSMENT_GRANT_TTL_SECONDS must be between 60 and 3600');
   }
 };
 

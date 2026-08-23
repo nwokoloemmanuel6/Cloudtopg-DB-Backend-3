@@ -1,22 +1,18 @@
 import { Router } from 'express';
-import express from 'express';
 import { SubscriptionController } from '../controllers/SubscriptionController';
 import { WebhookController } from '../controllers/WebhookController';
 import { authMiddleware } from '../../auth/middleware/auth';
 import { ErrorHandler } from '../../../middleware/errorHandler';
 import { validateBody, validateQuery, validateParams } from '../../../middleware/validation';
 import {
-  createSubscriptionSchema,
-  makePaymentSchema,
-  makePaymentParamsSchema,
   verifyPaymentQuerySchema,
   subscriptionIdParamsSchema,
   subscriptionTransactionsParamsSchema,
-  cancelSubscriptionSchema,
-  planTypeParamsSchema
+  cancelSubscriptionSchema
 } from '../validators/subscriptionValidators';
-import { AdminRole, UserRole } from '../../../types';
+import { AdminRole } from '../../../types';
 import { adminAuthMiddleware } from '../../admin/middleware/adminAuth';
+import { legacySubscriptionArchiveMiddleware } from '../middleware/legacySubscriptionArchive';
 
 const router = Router();
 const subscriptionController = new SubscriptionController();
@@ -35,16 +31,6 @@ router.post(
   webhookController.handlePaystackWebhook
 );
 
-/**
- * @route   POST /api/subscriptions/webhook/test
- * @desc    Test webhook endpoint (for development)
- * @access  Public
- */
-router.post(
-  '/webhook/test',
-  webhookController.testWebhook
-);
-
 // Public routes (require authentication only)
 
 /**
@@ -55,7 +41,7 @@ router.post(
 router.get(
   '/plans',
   authMiddleware.authenticate,
-  ErrorHandler.asyncHandler(subscriptionController.getPlans)
+  legacySubscriptionArchiveMiddleware.blockNewBusiness
 );
 
 /**
@@ -66,8 +52,7 @@ router.get(
 router.get(
   '/plans/:type',
   authMiddleware.authenticate,
-  validateParams(planTypeParamsSchema),
-  ErrorHandler.asyncHandler(subscriptionController.getPlanByType)
+  legacySubscriptionArchiveMiddleware.blockNewBusiness
 );
 
 /**
@@ -78,8 +63,7 @@ router.get(
 router.post(
   '/',
   authMiddleware.authenticate,
-  validateBody(createSubscriptionSchema),
-  ErrorHandler.asyncHandler(subscriptionController.createSubscription)
+  legacySubscriptionArchiveMiddleware.blockNewBusiness
 );
 
 /**
@@ -147,9 +131,7 @@ router.get(
 router.post(
   '/:subscriptionId/pay',
   authMiddleware.authenticate,
-  validateParams(makePaymentParamsSchema),
-  validateBody(makePaymentSchema),
-  ErrorHandler.asyncHandler(subscriptionController.makePayment)
+  legacySubscriptionArchiveMiddleware.blockNewBusiness
 );
 
 /**

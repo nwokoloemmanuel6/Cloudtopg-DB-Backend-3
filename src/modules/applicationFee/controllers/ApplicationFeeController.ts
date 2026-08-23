@@ -60,12 +60,21 @@ export class ApplicationFeeController {
         return;
       }
 
-      const applicationFee = await this.applicationFeeService.verifyPayment(reference);
+      const applicationFee = await this.applicationFeeService.verifyPayment(
+        reference,
+        req.user!._id.toString()
+      );
 
       const response: ApiResponse = {
         success: true,
         message: 'Application fee payment verified successfully',
-        data: applicationFee
+        data: {
+          id: applicationFee._id,
+          status: applicationFee.status,
+          amount: applicationFee.amount,
+          currency: applicationFee.currency,
+          paymentDate: applicationFee.paymentDate,
+        }
       };
 
       res.status(200).json(response);
@@ -88,6 +97,7 @@ export class ApplicationFeeController {
       const userId = req.user!._id.toString();
 
       const applicationFee = await this.applicationFeeService.getUserApplicationFee(userId);
+      const fee = this.applicationFeeService.getFeeConfiguration();
 
       if (!applicationFee) {
         const response: ApiResponse = {
@@ -95,7 +105,8 @@ export class ApplicationFeeController {
           message: 'No application fee payment found',
           data: {
             hasPaid: false,
-            amount: 20000
+            amount: fee.amount,
+            currency: fee.currency,
           }
         };
         res.status(200).json(response);
@@ -107,7 +118,10 @@ export class ApplicationFeeController {
         message: 'Application fee payment status retrieved successfully',
         data: {
           hasPaid: applicationFee.status === 'paid',
-          applicationFee
+          amount: fee.amount,
+          currency: fee.currency,
+          status: applicationFee.status,
+          paymentDate: applicationFee.paymentDate,
         }
       };
 
@@ -131,14 +145,15 @@ export class ApplicationFeeController {
       const userId = req.user!._id.toString();
 
       const hasPaid = await this.applicationFeeService.hasUserPaid(userId);
+      const fee = this.applicationFeeService.getFeeConfiguration();
 
       const response: ApiResponse = {
         success: true,
         message: hasPaid ? 'Application fee has been paid' : 'Application fee not paid',
         data: {
           hasPaid,
-          amount: 20000,
-          currency: 'NGN'
+          amount: fee.amount,
+          currency: fee.currency,
         }
       };
 

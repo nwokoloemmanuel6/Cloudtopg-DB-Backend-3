@@ -1,3 +1,4 @@
+import { ClientSession } from 'mongoose';
 import { BaseRepository } from '../../user/repositories/BaseRepository';
 import { ApplicationFee } from '../models/ApplicationFee';
 import { IApplicationFee, ApplicationFeeStatus } from '../../../types';
@@ -11,8 +12,8 @@ export class ApplicationFeeRepository extends BaseRepository<IApplicationFee> {
     return this.model.findOne({ userId }).sort({ createdAt: -1 });
   }
 
-  async findByReference(reference: string): Promise<IApplicationFee | null> {
-    return this.model.findOne({ paystackReference: reference });
+  async findByReference(reference: string, session?: ClientSession | null): Promise<IApplicationFee | null> {
+    return this.model.findOne({ paystackReference: reference }).session(session ?? null);
   }
 
   async findByStatus(status: ApplicationFeeStatus): Promise<IApplicationFee[]> {
@@ -43,6 +44,54 @@ export class ApplicationFeeRepository extends BaseRepository<IApplicationFee> {
         failureReason
       },
       { new: true }
+    );
+  }
+
+  /**
+   * Atomic PENDING -> PAID fence.
+   *
+   * Flips PENDING or FAILED to PAID so an authoritative later Paystack success
+   * can reconcile an earlier non-final observation. Returns null if already PAID
+   * (or in another state), so the caller can return the
+   * existing result without re-crediting the user or re-sending emails.
+   */
+  async markPaid(
+    reference: string,
+    paymentDate: Date,
+    metadata?: any,
+    paymentMethod?: string,
+    session?: ClientSession | null
+  ): Promise<IApplicationFee | null> {
+    return this.model.findOneAndUpdate(
+      {
+        paystackReference: reference,
+        status: { $in: [ApplicationFeeStatus.PENDING, ApplicationFeeStatus.FAILED] },
+      },
+      {
+        status: ApplicationFeeStatus.PAID,
+        paymentDate,
+        metadata,
+        paymentMethod,
+        failureReason: undefined,
+      },
+      { new: true, session: session ?? null }
+    );
+  }
+
+  async markFailed(
+    reference: string,
+    metadata?: any,
+    failureReason?: string,
+    session?: ClientSession | null
+  ): Promise<IApplicationFee | null> {
+    return this.model.findOneAndUpdate(
+      { paystackReference: reference, status: ApplicationFeeStatus.PENDING },
+      {
+        status: ApplicationFeeStatus.FAILED,
+        metadata,
+        failureReason,
+      },
+      { new: true, session: session ?? null }
     );
   }
 

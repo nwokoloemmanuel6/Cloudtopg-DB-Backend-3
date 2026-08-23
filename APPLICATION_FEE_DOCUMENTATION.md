@@ -483,23 +483,26 @@ GET /api/application-fee/check
 
 | Feature | Application Fee | Subscription |
 |---------|----------------|--------------|
-| **Amount** | ₦20,000 | ₦600,000 |
-| **Frequency** | One-time | Recurring (installments) |
-| **Purpose** | Application processing | Course access |
-| **Payment Plans** | No | Yes (3 plans) |
-| **Installments** | No | Yes |
-| **Refundable** | Optional | No |
-| **Tracks Semesters** | No | Yes |
+| **Amount** | ₦20,000 | Archived legacy records only |
+| **Frequency** | One-time | New payments disabled |
+| **Purpose** | Application processing and assessment access | Historical 12-month-program reconciliation |
+| **Payment Plans** | No | Three archived plans (inactive) |
+| **Installments** | No | New installments disabled |
+| **Refundable** | Non-refundable | Historical policy only |
+| **Tracks Semesters** | No | Historical records only |
 
 ## ⚙️ Configuration
 
 ### Change Application Fee Amount
 
-Edit `src/modules/applicationFee/services/ApplicationFeeService.ts`:
+Set the server-owned environment configuration:
 
-```typescript
-private readonly APPLICATION_FEE_AMOUNT = 25000; // Change to new amount
+```dotenv
+APPLICATION_FEE_AMOUNT=20000
+APPLICATION_FEE_CURRENCY=NGN
 ```
+
+Do not hardcode a different amount in portal or exams client code.
 
 ### Enable/Disable Application Fee
 

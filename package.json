@@ -11,7 +11,7 @@
     "test": "jest",
     "lint": "eslint src/**/*.ts",
     "lint:fix": "eslint src/**/*.ts --fix",
-    "seed:payment-plans": "ts-node src/modules/subscription/scripts/seedPaymentPlans.ts"
+    "seed:legacy-payment-plans:test": "ts-node src/modules/subscription/archive/seedLegacyPaymentPlans.ts"
   },
   "keywords": [
     "education",

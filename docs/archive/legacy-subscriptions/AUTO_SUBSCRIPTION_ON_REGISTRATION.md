@@ -1,4 +1,6 @@
-# Auto Subscription on Registration
+# ARCHIVED — Auto Subscription on Registration
+
+> Historical reference only. Automatic tuition-subscription creation was retired on 2026-07-23 for the four-month Sponsored Accelerator. Do not restore this behavior: new applicants pay only the ₦20,000 application fee.
 
 ## ✅ What Was Implemented
 

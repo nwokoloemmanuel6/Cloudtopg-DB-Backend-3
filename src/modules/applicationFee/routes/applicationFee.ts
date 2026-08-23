@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { ApplicationFeeController } from '../controllers/ApplicationFeeController';
+import { AssessmentAccessController } from '../controllers/AssessmentAccessController';
 import { authMiddleware } from '../../auth/middleware/auth';
 import { ErrorHandler } from '../../../middleware/errorHandler';
 import { validateBody, validateQuery } from '../../../middleware/validation';
@@ -11,6 +12,7 @@ import { UserRole } from '../../../types';
 
 const router = Router();
 const applicationFeeController = new ApplicationFeeController();
+const assessmentAccessController = new AssessmentAccessController();
 
 /**
  * @route   POST /api/application-fee/pay
@@ -56,6 +58,17 @@ router.get(
   '/check',
   authMiddleware.authenticate,
   ErrorHandler.asyncHandler(applicationFeeController.checkPaymentStatus)
+);
+
+/**
+ * @route   POST /api/application-fee/assessment-grant
+ * @desc    Issue a short-lived, non-PII assessment access grant
+ * @access  Private (verified application fee required)
+ */
+router.post(
+  '/assessment-grant',
+  authMiddleware.authenticate,
+  ErrorHandler.asyncHandler(assessmentAccessController.issueGrant)
 );
 
 /**

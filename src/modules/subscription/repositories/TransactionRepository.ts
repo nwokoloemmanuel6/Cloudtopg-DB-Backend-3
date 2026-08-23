@@ -1,3 +1,4 @@
+import { ClientSession } from 'mongoose';
 import { BaseRepository } from '../../user/repositories/BaseRepository';
 import { Transaction } from '../models/Transaction';
 import { ITransaction, TransactionStatus } from '../../../types';
@@ -15,8 +16,8 @@ export class TransactionRepository extends BaseRepository<ITransaction> {
     return this.model.find({ subscriptionId }).sort({ createdAt: -1 });
   }
 
-  async findByReference(reference: string): Promise<ITransaction | null> {
-    return this.model.findOne({ paystackReference: reference });
+  async findByReference(reference: string, session?: ClientSession | null): Promise<ITransaction | null> {
+    return this.model.findOne({ paystackReference: reference }).session(session ?? null);
   }
 
   async findByStatus(status: TransactionStatus): Promise<ITransaction[]> {
@@ -28,7 +29,8 @@ export class TransactionRepository extends BaseRepository<ITransaction> {
     status: TransactionStatus,
     paymentDate?: Date,
     metadata?: any,
-    failureReason?: string
+    failureReason?: string,
+    session?: ClientSession | null
   ): Promise<ITransaction | null> {
     return this.model.findOneAndUpdate(
       { paystackReference: reference },
@@ -38,7 +40,54 @@ export class TransactionRepository extends BaseRepository<ITransaction> {
         metadata,
         failureReason
       },
-      { new: true }
+      { new: true, session: session ?? null }
+    );
+  }
+
+  /**
+   * Atomic PENDING -> SUCCESS fence.
+   *
+   * Flips PENDING or FAILED to SUCCESS. Allowing FAILED supports authoritative
+   * Paystack reconciliation if an earlier redirect observed a non-final state.
+   * If the transaction is already SUCCESS (or another state), returns null — meaning
+   * another worker/webhook already processed it and the caller must re-fetch
+   * the existing result instead of re-crediting the user.
+   */
+  async markSuccess(
+    reference: string,
+    paymentDate: Date,
+    metadata?: any,
+    session?: ClientSession | null
+  ): Promise<ITransaction | null> {
+    return this.model.findOneAndUpdate(
+      {
+        paystackReference: reference,
+        status: { $in: [TransactionStatus.PENDING, TransactionStatus.FAILED] },
+      },
+      {
+        status: TransactionStatus.SUCCESS,
+        paymentDate,
+        metadata,
+        failureReason: undefined,
+      },
+      { new: true, session: session ?? null }
+    );
+  }
+
+  async markFailed(
+    reference: string,
+    metadata?: any,
+    failureReason?: string,
+    session?: ClientSession | null
+  ): Promise<ITransaction | null> {
+    return this.model.findOneAndUpdate(
+      { paystackReference: reference, status: TransactionStatus.PENDING },
+      {
+        status: TransactionStatus.FAILED,
+        metadata,
+        failureReason,
+      },
+      { new: true, session: session ?? null }
     );
   }
 

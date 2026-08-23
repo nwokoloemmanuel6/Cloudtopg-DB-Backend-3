@@ -1,4 +1,6 @@
-# 🚀 Subscription Module - Setup Checklist
+# ARCHIVED — Subscription Module Setup Checklist
+
+> Historical 12-month-program documentation only. Do not follow these setup or seeding instructions in production. The ₦150K/₦300K/₦600K tuition plans are archived; only the ₦20,000 application-fee flow remains live.
 
 Follow this checklist to get your subscription system up and running!
 

@@ -1,4 +1,6 @@
-# Subscription Module - Complete Implementation Summary
+# ARCHIVED — Legacy Subscription Module Implementation Summary
+
+> Historical compatibility and reconciliation reference only. New legacy-plan discovery and payment creation are disabled. Preserve the models and old records for history and late Paystack settlement; do not sell or seed these plans.
 
 ## 🎉 What Was Created
 

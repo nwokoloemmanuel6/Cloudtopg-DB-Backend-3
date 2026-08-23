@@ -46,7 +46,7 @@ export class PaystackService {
 
       return response.data;
     } catch (error: any) {
-      console.error('Paystack initialization error:', error.response?.data || error.message);
+      console.error('Paystack initialization error:', error.response?.data?.message || error.message);
       throw new Error(
         error.response?.data?.message || 'Failed to initialize payment'
       );
@@ -61,7 +61,7 @@ export class PaystackService {
       const response = await this.api.get(`/transaction/verify/${reference}`);
       return response.data;
     } catch (error: any) {
-      console.error('Paystack verification error:', error.response?.data || error.message);
+      console.error('Paystack verification error:', error.response?.data?.message || error.message);
       throw new Error(
         error.response?.data?.message || 'Failed to verify payment'
       );
@@ -76,7 +76,7 @@ export class PaystackService {
       const response = await this.api.get(`/transaction/verify/${reference}`);
       return response.data;
     } catch (error: any) {
-      console.error('Paystack get transaction error:', error.response?.data || error.message);
+      console.error('Paystack get transaction error:', error.response?.data?.message || error.message);
       throw new Error(
         error.response?.data?.message || 'Failed to get transaction details'
       );
@@ -96,7 +96,7 @@ export class PaystackService {
       });
       return response.data;
     } catch (error: any) {
-      console.error('Paystack list transactions error:', error.response?.data || error.message);
+      console.error('Paystack list transactions error:', error.response?.data?.message || error.message);
       throw new Error(
         error.response?.data?.message || 'Failed to list transactions'
       );

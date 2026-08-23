@@ -2,182 +2,155 @@ import { Request, Response } from 'express';
 import crypto from 'crypto';
 import { SubscriptionService } from '../services/SubscriptionService';
 import { ApplicationFeeService } from '../../applicationFee/services/ApplicationFeeService';
-import { ApiResponse } from '../../../types';
 import { config } from '../../../config';
+
+export interface WebhookControllerDeps {
+  subscriptionService?: SubscriptionService;
+  applicationFeeService?: ApplicationFeeService;
+}
+
+/**
+ * Paystack webhook signature is a lowercase hex SHA-512 (128 chars / 64 bytes).
+ */
+const HEX_SHA512_LENGTH = 128;
+const HEX_RE = /^[a-f0-9]+$/i;
 
 export class WebhookController {
   private subscriptionService: SubscriptionService;
   private applicationFeeService: ApplicationFeeService;
 
-  constructor() {
-    this.subscriptionService = new SubscriptionService();
-    this.applicationFeeService = new ApplicationFeeService();
+  constructor(deps?: WebhookControllerDeps) {
+    this.subscriptionService = deps?.subscriptionService ?? new SubscriptionService();
+    this.applicationFeeService = deps?.applicationFeeService ?? new ApplicationFeeService();
   }
 
   /**
-   * Handle Paystack webhook events
+   * Verify the Paystack webhook signature over the exact raw request bytes.
+   * Returns true only when the signature is well-formed and matches the HMAC.
+   */
+  private verifySignature(rawBody: Buffer, signatureHeader: unknown): boolean {
+    if (typeof signatureHeader !== 'string' || signatureHeader.length === 0) {
+      return false;
+    }
+    // Strict validation: must be a lowercase hex SHA-512 of the correct length.
+    if (signatureHeader.length !== HEX_SHA512_LENGTH || !HEX_RE.test(signatureHeader)) {
+      return false;
+    }
+
+    const digest = crypto
+      .createHmac('sha512', config.paystack.secretKey)
+      .update(rawBody)
+      .digest('hex');
+
+    const digestBuffer = Buffer.from(digest, 'hex');
+    const signatureBuffer = Buffer.from(signatureHeader, 'hex');
+
+    // Lengths must match before timingSafeEqual (it throws otherwise).
+    if (digestBuffer.length !== signatureBuffer.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(digestBuffer, signatureBuffer);
+  }
+
+  /**
+   * Handle Paystack webhook events.
+   *
+   * Contract:
+   *  - 400 when the raw body is missing or the signature is missing/invalid.
+   *  - 500/503 when a verified event fails to process (so Paystack retries).
+   *  - 200 only for successfully processed, already processed, or intentionally
+   *    ignored verified events.
+   *
+   * No PII or metadata is logged — only event type and reference.
    */
   public handlePaystackWebhook = async (req: Request, res: Response): Promise<void> => {
+    // 1. Require the exact raw bytes captured by express.raw.
+    if (!Buffer.isBuffer(req.body)) {
+      res.status(400).send('Raw body required');
+      return;
+    }
+    const rawBody = req.body;
+
+    // 2. Verify the signature BEFORE parsing (avoids processing untrusted JSON).
+    const signature = req.headers['x-paystack-signature'];
+    if (!this.verifySignature(rawBody, signature)) {
+      res.status(400).send('Invalid signature');
+      return;
+    }
+
+    // 3. Signature verified — safe to parse.
+    let event: any;
     try {
-      // Parse body if it's a buffer (from express.raw)
-      let body: any;
-      let bodyString: string;
+      event = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      res.status(400).send('Invalid JSON payload');
+      return;
+    }
 
-      if (Buffer.isBuffer(req.body)) {
-        bodyString = req.body.toString('utf8');
-        body = JSON.parse(bodyString);
-      } else {
-        body = req.body;
-        bodyString = JSON.stringify(req.body);
-      }
+    const eventType: string = event?.event;
+    const reference: string | undefined = event?.data?.reference;
 
-      // Verify webhook signature
-      const hash = crypto
-        .createHmac('sha512', config.paystack.secretKey)
-        .update(bodyString)
-        .digest('hex');
-
-      const signature = req.headers['x-paystack-signature'];
-
-      if (hash !== signature) {
-        console.error('Invalid webhook signature');
-        res.status(400).send('Invalid signature');
-        return;
-      }
-
-      // Get webhook event
-      const event = body;
-      console.log('Paystack webhook event:', event.event);
-
-      // Handle different event types
-      switch (event.event) {
+    // 4. Dispatch. Processing errors propagate to a non-2xx response so Paystack
+    //    retries. charge.success specifically must not swallow errors.
+    try {
+      switch (eventType) {
         case 'charge.success':
           await this.handleChargeSuccess(event);
           break;
 
         case 'charge.failed':
-          await this.handleChargeFailed(event);
+          // Intentionally ignored — failed charges are tracked via Paystack
+          // verify calls from the redirect flow. Acknowledge so Paystack stops
+          // retrying.
+          console.log('Paystack webhook: charge.failed acknowledged', { reference });
           break;
 
         case 'transfer.success':
-          console.log('Transfer success event:', event.data.reference);
-          break;
-
         case 'transfer.failed':
-          console.log('Transfer failed event:', event.data.reference);
+          // Not applicable to the current payment model — acknowledge to stop
+          // retries. Safe to ignore.
+          console.log('Paystack webhook: transfer event ignored', { eventType, reference });
           break;
 
         default:
-          console.log('Unhandled webhook event:', event.event);
+          // Unknown verified event — acknowledge so Paystack does not retry.
+          console.log('Paystack webhook: unhandled event acknowledged', { eventType, reference });
       }
 
-      // Always return 200 to acknowledge receipt
       res.status(200).send('Webhook received');
     } catch (error) {
-      console.error('Webhook processing error:', error);
-      // Still return 200 to prevent Paystack from retrying
-      res.status(200).send('Webhook received');
+      // Transient/processing failure — signal Paystack to retry.
+      console.error('Paystack webhook processing error', {
+        eventType,
+        reference,
+        message: error instanceof Error ? error.message : 'Unknown error',
+      });
+      res.status(500).send('Webhook processing failed');
     }
   };
 
   /**
-   * Handle successful charge event
+   * Handle a verified charge.success event.
+   *
+   * Routes to the application-fee or subscription payment service based on the
+   * payment metadata. Both services are idempotent, so duplicate deliveries are
+   * safe. Errors propagate to the caller (and thus to Paystack as a non-2xx) —
+   * they are NOT swallowed.
    */
   private async handleChargeSuccess(event: any): Promise<void> {
-    try {
-      const { reference, amount, customer, metadata } = event.data;
+    const { reference, metadata } = event?.data ?? {};
+    if (!reference) {
+      throw new Error('charge.success missing reference');
+    }
 
-      console.log('Processing successful charge:', {
-        reference,
-        amount,
-        email: customer?.email,
-        metadata
-      });
+    const paymentType = metadata?.paymentType || 'subscription';
 
-      // Check if this is an application fee payment or subscription payment
-      const paymentType = metadata?.paymentType || 'subscription';
-
-      if (paymentType === 'application_fee' || reference.startsWith('APP-')) {
-        // Handle application fee payment
-        const applicationFee = await this.applicationFeeService.verifyPayment(reference);
-
-        console.log('Application fee payment verified:', {
-          reference,
-          userId: applicationFee.userId,
-          status: applicationFee.status,
-          amount: applicationFee.amount
-        });
-
-        // Optional: Send notification email
-        // await emailService.sendApplicationFeeConfirmation(customer.email, applicationFee);
-
-      } else {
-        // Handle subscription payment
-        const result = await this.subscriptionService.verifyPayment(reference);
-
-        console.log('Subscription payment verification result:', {
-          reference,
-          subscriptionId: result.subscription._id,
-          status: result.subscription.status,
-          currentSemester: result.subscription.currentSemester,
-          amountPaid: result.subscription.totalAmountPaid
-        });
-
-        // Optional: Send notification email
-        // await emailService.sendPaymentConfirmation(customer.email, result);
-      }
-
-    } catch (error) {
-      console.error('Error handling charge.success:', error);
-      // Don't throw - we don't want to return error to Paystack
+    if (paymentType === 'application_fee' || (typeof reference === 'string' && reference.startsWith('APP-'))) {
+      await this.applicationFeeService.verifyPayment(reference);
+      console.log('Paystack webhook: application fee processed', { reference });
+    } else {
+      await this.subscriptionService.verifyPayment(reference);
+      console.log('Paystack webhook: subscription payment processed', { reference });
     }
   }
-
-  /**
-   * Handle failed charge event
-   */
-  private async handleChargeFailed(event: any): Promise<void> {
-    try {
-      const { reference, customer, gateway_response } = event.data;
-
-      console.log('Processing failed charge:', {
-        reference,
-        email: customer?.email,
-        reason: gateway_response
-      });
-
-      // Optional: Update transaction status or notify user
-      // await emailService.sendPaymentFailureNotification(customer.email, gateway_response);
-
-    } catch (error) {
-      console.error('Error handling charge.failed:', error);
-    }
-  }
-
-  /**
-   * Test webhook endpoint (for development/testing)
-   */
-  public testWebhook = async (req: Request, res: Response): Promise<void> => {
-    try {
-      const response: ApiResponse = {
-        success: true,
-        message: 'Webhook endpoint is working',
-        data: {
-          receivedBody: req.body,
-          headers: req.headers,
-          timestamp: new Date().toISOString()
-        }
-      };
-
-      res.status(200).json(response);
-    } catch (error) {
-      const response: ApiResponse = {
-        success: false,
-        message: 'Webhook test failed',
-        errors: [error instanceof Error ? error.message : 'Unknown error']
-      };
-      res.status(500).json(response);
-    }
-  };
 }
-

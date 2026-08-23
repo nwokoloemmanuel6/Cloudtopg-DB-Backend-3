@@ -230,14 +230,30 @@ export class SubscriptionController {
         return;
       }
 
-      const result = await this.subscriptionService.verifyPayment(reference);
+      const result = await this.subscriptionService.verifyPayment(
+        reference,
+        req.user!._id.toString()
+      );
 
       const response: ApiResponse = {
         success: true,
         message: 'Payment verified successfully',
         data: {
-          transaction: result.transaction,
-          subscription: result.subscription
+          transaction: {
+            id: result.transaction._id,
+            status: result.transaction.status,
+            amount: result.transaction.amount,
+            currency: result.transaction.currency,
+            paymentDate: result.transaction.paymentDate,
+          },
+          subscription: {
+            id: result.subscription._id,
+            status: result.subscription.status,
+            totalAmountPaid: result.subscription.totalAmountPaid,
+            amountRemaining: result.subscription.amountRemaining,
+            currentSemester: result.subscription.currentSemester,
+            nextPaymentDue: result.subscription.nextPaymentDue,
+          },
         }
       };
 
@@ -524,12 +540,18 @@ export class SubscriptionController {
       const accessInfo = await this.subscriptionService.checkUserAccess(userId);
 
       const response: ApiResponse = {
-        success: accessInfo.hasAccess,
+        success: true,
         message: accessInfo.message,
-        data: accessInfo.subscription
+        data: {
+          hasAccess: accessInfo.hasAccess,
+          subscription: accessInfo.subscription
+        }
       };
 
-      res.status(accessInfo.hasAccess ? 200 : 403).json(response);
+      // Access status is a query, not a protected content response. Return 200
+      // for both states so clients can render the correct gate without treating
+      // an unpaid subscription as a transport error.
+      res.status(200).json(response);
     } catch (error) {
       console.error('Check access error:', error);
       const response: ApiResponse = {
